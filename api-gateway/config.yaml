@@ -1,0 +1,27 @@
+server:
+  port: 8000
+  readTimeout: 10
+  writeTimeout: 10
+
+jwt:
+  secret: "trading-super-secret-jwt-key-change-me-in-production-2024"
+  expireHours: 24
+
+rateLimit:
+  requestsPerSecond: 100.0
+  burstSize: 200
+  enabled: true
+
+matching:
+  apiUrl: "http://localhost:8081"
+  webSocketUrl: "ws://localhost:8080"
+
+redis:
+  addr: "localhost:6379"
+  password: ""
+  db: 0
+  enabled: false
+
+logging:
+  level: "info"
+  format: "console"
