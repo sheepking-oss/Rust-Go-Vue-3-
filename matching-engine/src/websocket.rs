@@ -1,42 +1,38 @@
-use crate::matching::{create_matching_channels, MatchingCommand, MatchingEngine};
+use crate::matching::MatchingCommand;
 use crate::order::{Order, OrderBookUpdate, Trade, WebSocketMessage};
-use crate::orderbook::OrderBookManager;
 use crossbeam_channel::Sender;
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::broadcast;
 use tokio_tungstenite::{accept_async, tungstenite::protocol::Message};
 use tracing::{debug, error, info};
 
 pub struct WebSocketServer {
-    orderbook_manager: Arc<OrderBookManager>,
     matching_tx: Sender<MatchingCommand>,
     trade_rx: broadcast::Receiver<Trade>,
     order_update_rx: broadcast::Receiver<Order>,
     orderbook_update_rx: broadcast::Receiver<OrderBookUpdate>,
-    connections: Arc<DashMap<String, ConnectionState>>,
+    pub connections: Arc<DashMap<String, ConnectionState>>,
     client_counter: AtomicU64,
 }
 
-struct ConnectionState {
-    id: String,
-    symbols: Vec<String>,
-    sender: tokio::sync::mpsc::UnboundedSender<Message>,
+pub struct ConnectionState {
+    pub id: String,
+    pub symbols: Vec<String>,
+    pub sender: tokio::sync::mpsc::UnboundedSender<Message>,
 }
 
 impl WebSocketServer {
     pub fn new(
-        orderbook_manager: Arc<OrderBookManager>,
         matching_tx: Sender<MatchingCommand>,
         trade_rx: broadcast::Receiver<Trade>,
         order_update_rx: broadcast::Receiver<Order>,
         orderbook_update_rx: broadcast::Receiver<OrderBookUpdate>,
     ) -> Self {
         Self {
-            orderbook_manager,
             matching_tx,
             trade_rx,
             order_update_rx,
@@ -83,7 +79,6 @@ impl WebSocketServer {
                     read,
                     client_id,
                     self.connections.clone(),
-                    self.orderbook_manager.clone(),
                     self.matching_tx.clone(),
                 ));
             }
@@ -97,7 +92,6 @@ impl WebSocketServer {
         mut read: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<TcpStream>>,
         client_id: String,
         connections: Arc<DashMap<String, ConnectionState>>,
-        orderbook_manager: Arc<OrderBookManager>,
         matching_tx: Sender<MatchingCommand>,
     ) {
         while let Some(msg) = read.next().await {
@@ -107,7 +101,6 @@ impl WebSocketServer {
                         &text,
                         &client_id,
                         &connections,
-                        &orderbook_manager,
                         &matching_tx,
                     ).await {
                         error!("Error handling message from {}: {}", client_id, e);
@@ -132,7 +125,6 @@ impl WebSocketServer {
         text: &str,
         client_id: &str,
         connections: &Arc<DashMap<String, ConnectionState>>,
-        orderbook_manager: &Arc<OrderBookManager>,
         matching_tx: &Sender<MatchingCommand>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let message: WebSocketMessage = serde_json::from_str(text)?;
