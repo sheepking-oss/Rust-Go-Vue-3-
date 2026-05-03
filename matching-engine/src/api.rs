@@ -1,10 +1,7 @@
 use crate::matching::MatchingCommand;
 use crate::order::{Order, OrderBookUpdate, OrderSide, OrderType};
-use crate::orderbook::OrderBookManager;
 use crossbeam_channel::Sender;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use tokio::sync::RwLock;
 use warp::Filter;
 use tracing::{debug, info};
 
@@ -51,12 +48,6 @@ fn with_matching_tx(
     warp::any().map(move || tx.clone())
 }
 
-fn with_orderbook_manager(
-    ob: Arc<OrderBookManager>,
-) -> impl Filter<Extract = (Arc<OrderBookManager>,), Error = std::convert::Infallible> + Clone {
-    warp::any().map(move || ob.clone())
-}
-
 fn with_cors() -> impl Filter<Extract = (), Error = warp::Rejection> + Clone {
     warp::cors()
         .allow_any_origin()
@@ -65,7 +56,6 @@ fn with_cors() -> impl Filter<Extract = (), Error = warp::Rejection> + Clone {
 }
 
 pub async fn start_api_server(
-    orderbook_manager: Arc<OrderBookManager>,
     matching_tx: Sender<MatchingCommand>,
     port: u16,
 ) {
@@ -86,7 +76,6 @@ pub async fn start_api_server(
     
     let orderbook = warp::path!("orderbook" / String)
         .and(warp::get())
-        .and(with_orderbook_manager(orderbook_manager.clone()))
         .and(with_matching_tx(matching_tx.clone()))
         .and_then(handle_orderbook);
     
@@ -208,7 +197,6 @@ async fn handle_cancel_order(
 
 async fn handle_orderbook(
     symbol: String,
-    _orderbook_manager: Arc<OrderBookManager>,
     matching_tx: Sender<MatchingCommand>,
 ) -> Result<impl warp::Reply, std::convert::Infallible> {
     let (snapshot_tx, snapshot_rx) = crossbeam_channel::unbounded();

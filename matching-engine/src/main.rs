@@ -1,7 +1,6 @@
 use matching_engine::config::Config;
 use matching_engine::matching::{create_matching_channels, MatchingCommand, MatchingEngine};
 use matching_engine::order::{Order, OrderBookUpdate, Trade};
-use matching_engine::orderbook::OrderBookManager;
 use matching_engine::websocket::{MarketDataBroadcaster, WebSocketServer};
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -14,7 +13,6 @@ async fn main() {
     tracing_subscriber::fmt::init();
     
     let config = Config::default();
-    let orderbook_manager = Arc::new(OrderBookManager::new());
     let (matching_tx, matching_rx) = create_matching_channels();
     
     let (trade_tx, trade_rx) = broadcast::channel(10000);
@@ -30,7 +28,6 @@ async fn main() {
     let broadcaster_ob_rx = orderbook_update_tx.subscribe();
     
     let matching_engine = MatchingEngine::new(
-        orderbook_manager.clone(),
         matching_rx,
         trade_tx,
         order_update_tx,
@@ -42,7 +39,6 @@ async fn main() {
     });
     
     let ws_server = WebSocketServer::new(
-        orderbook_manager.clone(),
         matching_tx.clone(),
         ws_trade_rx,
         ws_order_rx,
@@ -66,5 +62,5 @@ async fn main() {
         broadcaster.run().await;
     });
     
-    api::start_api_server(orderbook_manager, matching_tx, config.api_port).await;
+    api::start_api_server(matching_tx, config.api_port).await;
 }

@@ -1,5 +1,5 @@
 use crate::order::{Order, OrderBookUpdate, OrderSide, OrderStatus, Trade, WebSocketMessage};
-use crate::orderbook::{OrderBook, OrderBookManager};
+use crate::orderbook::SingleThreadedOrderBooks;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use dashmap::DashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +14,7 @@ pub enum MatchingCommand {
 }
 
 pub struct MatchingEngine {
-    orderbook_manager: Arc<OrderBookManager>,
+    books: SingleThreadedOrderBooks,
     command_rx: Receiver<MatchingCommand>,
     trade_tx: broadcast::Sender<Trade>,
     order_update_tx: broadcast::Sender<Order>,
@@ -25,14 +25,13 @@ pub struct MatchingEngine {
 
 impl MatchingEngine {
     pub fn new(
-        orderbook_manager: Arc<OrderBookManager>,
         command_rx: Receiver<MatchingCommand>,
         trade_tx: broadcast::Sender<Trade>,
         order_update_tx: broadcast::Sender<Order>,
         orderbook_update_tx: broadcast::Sender<OrderBookUpdate>,
     ) -> Self {
         Self {
-            orderbook_manager,
+            books: SingleThreadedOrderBooks::new(),
             command_rx,
             trade_tx,
             order_update_tx,
@@ -43,7 +42,7 @@ impl MatchingEngine {
     }
 
     pub fn run(mut self) {
-        info!("Matching engine started");
+        info!("Matching engine started (single-threaded, no RwLock)");
         
         while let Ok(cmd) = self.command_rx.recv() {
             match cmd {
@@ -54,11 +53,21 @@ impl MatchingEngine {
                     self.process_cancel_order(&symbol, order_id);
                 }
                 MatchingCommand::GetSnapshot { symbol, depth, reply } => {
-                    if let Some(book) = self.orderbook_manager.get(&symbol) {
-                        let snapshot = tokio::runtime::Handle::current().block_on(async {
-                            book.read().await.get_snapshot(depth)
-                        });
+                    if let Some(snapshot) = self.books.get_snapshot(&symbol, depth) {
                         let _ = reply.send(snapshot);
+                    } else {
+                        let empty = OrderBookUpdate {
+                            symbol,
+                            bids: Vec::new(),
+                            asks: Vec::new(),
+                            last_price: None,
+                            sequence: 0,
+                            timestamp: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_micros() as u64,
+                        };
+                        let _ = reply.send(empty);
                     }
                 }
             }
@@ -77,28 +86,23 @@ impl MatchingEngine {
 
         self.pending_orders.insert(order_id, (symbol.clone(), side));
 
-        if let Some(book) = self.orderbook_manager.get(&symbol) {
-            let rt = tokio::runtime::Handle::current();
-            
-            rt.block_on(async {
-                let mut book_guard = book.write().await;
-                
-                match order.order_type {
-                    crate::order::OrderType::Market => {
-                        self.match_market_order(&mut book_guard, order).await;
-                    }
-                    crate::order::OrderType::Limit => {
-                        self.match_limit_order(&mut book_guard, order).await;
-                    }
-                }
+        let book = self.books.get_or_create(&symbol);
+        
+        match order.order_type {
+            crate::order::OrderType::Market => {
+                self.match_market_order(book, order);
+            }
+            crate::order::OrderType::Limit => {
+                self.match_limit_order(book, order);
+            }
+        }
 
-                let snapshot = book_guard.get_snapshot(20);
-                let _ = self.orderbook_update_tx.send(snapshot);
-            });
+        if let Some(snapshot) = self.books.get_snapshot(&symbol, 20) {
+            let _ = self.orderbook_update_tx.send(snapshot);
         }
     }
 
-    async fn match_limit_order(&mut self, book: &mut OrderBook, mut order: Order) {
+    fn match_limit_order(&mut self, book: &mut OrderBook, mut order: Order) {
         let is_buy = order.side == OrderSide::Buy;
         let order_price = order.price;
         let mut remaining = order.remaining_quantity();
@@ -131,38 +135,56 @@ impl MatchingEngine {
             let Some(level) = price_level else { break };
 
             while remaining > 0 && !level.orders.is_empty() {
-                let maker_order = &mut level.orders[0];
-                let fill_qty = std::cmp::min(remaining, maker_order.remaining_quantity());
+                let fill_qty: u64;
+                let maker_order_id: uuid::Uuid;
+                let maker_user_id: String;
+                let maker_remaining: u64;
 
-                if fill_qty > 0 {
-                    let trade = Trade::new(
-                        book.symbol.clone(),
-                        if is_buy { order.id } else { maker_order.id },
-                        if is_buy { maker_order.id } else { order.id },
-                        if is_buy { order.user_id.clone() } else { maker_order.user_id.clone() },
-                        if is_buy { maker_order.user_id.clone() } else { order.user_id.clone() },
-                        best_price,
-                        fill_qty,
-                        !is_buy,
-                    );
+                {
+                    let maker_order = &mut level.orders[0];
+                    maker_remaining = maker_order.remaining_quantity();
+                    fill_qty = std::cmp::min(remaining, maker_remaining);
+                    maker_order_id = maker_order.id;
+                    maker_user_id = maker_order.user_id.clone();
 
-                    order.filled_quantity += fill_qty;
-                    maker_order.filled_quantity += fill_qty;
-                    level.total_quantity -= fill_qty;
-                    remaining -= fill_qty;
-                    book.last_price = Some(best_price);
+                    if fill_qty > 0 {
+                        let trade = Trade::new(
+                            book.symbol.clone(),
+                            if is_buy { order.id } else { maker_order_id },
+                            if is_buy { maker_order_id } else { order.id },
+                            if is_buy { order.user_id.clone() } else { maker_user_id.clone() },
+                            if is_buy { maker_user_id } else { order.user_id.clone() },
+                            best_price,
+                            fill_qty,
+                            !is_buy,
+                        );
 
-                    debug!("Trade executed: price={}, qty={}", best_price, fill_qty);
+                        order.filled_quantity += fill_qty;
+                        maker_order.filled_quantity += fill_qty;
+                        
+                        level.update_partial_fill(fill_qty);
+                        
+                        remaining -= fill_qty;
+                        book.set_last_price(best_price);
 
-                    let _ = self.trade_tx.send(trade.clone());
+                        debug!("Trade executed: price={}, qty={}", best_price, fill_qty);
 
-                    if maker_order.remaining_quantity() == 0 {
-                        maker_order.status = OrderStatus::Filled;
-                        let _ = self.order_update_tx.send(maker_order.clone());
+                        let _ = self.trade_tx.send(trade.clone());
+
+                        if maker_order.remaining_quantity() == 0 {
+                            maker_order.status = OrderStatus::Filled;
+                            let _ = self.order_update_tx.send(maker_order.clone());
+                        } else {
+                            maker_order.status = OrderStatus::PartiallyFilled;
+                            let _ = self.order_update_tx.send(maker_order.clone());
+                        }
+                    }
+                }
+
+                if remaining > 0 && !level.orders.is_empty() {
+                    let first_order = &level.orders[0];
+                    if first_order.remaining_quantity() == 0 {
                         level.orders.remove(0);
-                    } else {
-                        maker_order.status = OrderStatus::PartiallyFilled;
-                        let _ = self.order_update_tx.send(maker_order.clone());
                     }
                 }
             }
@@ -191,7 +213,7 @@ impl MatchingEngine {
         book.increment_sequence();
     }
 
-    async fn match_market_order(&mut self, book: &mut OrderBook, mut order: Order) {
+    fn match_market_order(&mut self, book: &mut OrderBook, mut order: Order) {
         let is_buy = order.side == OrderSide::Buy;
         let mut remaining = order.remaining_quantity();
 
@@ -213,36 +235,53 @@ impl MatchingEngine {
             let Some(level) = price_level else { break };
 
             while remaining > 0 && !level.orders.is_empty() {
-                let maker_order = &mut level.orders[0];
-                let fill_qty = std::cmp::min(remaining, maker_order.remaining_quantity());
+                let fill_qty: u64;
+                let maker_order_id: uuid::Uuid;
+                let maker_user_id: String;
 
-                if fill_qty > 0 {
-                    let trade = Trade::new(
-                        book.symbol.clone(),
-                        if is_buy { order.id } else { maker_order.id },
-                        if is_buy { maker_order.id } else { order.id },
-                        if is_buy { order.user_id.clone() } else { maker_order.user_id.clone() },
-                        if is_buy { maker_order.user_id.clone() } else { order.user_id.clone() },
-                        best_price,
-                        fill_qty,
-                        !is_buy,
-                    );
+                {
+                    let maker_order = &mut level.orders[0];
+                    let maker_remaining = maker_order.remaining_quantity();
+                    fill_qty = std::cmp::min(remaining, maker_remaining);
+                    maker_order_id = maker_order.id;
+                    maker_user_id = maker_order.user_id.clone();
 
-                    order.filled_quantity += fill_qty;
-                    maker_order.filled_quantity += fill_qty;
-                    level.total_quantity -= fill_qty;
-                    remaining -= fill_qty;
-                    book.last_price = Some(best_price);
+                    if fill_qty > 0 {
+                        let trade = Trade::new(
+                            book.symbol.clone(),
+                            if is_buy { order.id } else { maker_order_id },
+                            if is_buy { maker_order_id } else { order.id },
+                            if is_buy { order.user_id.clone() } else { maker_user_id.clone() },
+                            if is_buy { maker_user_id } else { order.user_id.clone() },
+                            best_price,
+                            fill_qty,
+                            !is_buy,
+                        );
 
-                    let _ = self.trade_tx.send(trade.clone());
+                        order.filled_quantity += fill_qty;
+                        maker_order.filled_quantity += fill_qty;
+                        
+                        level.update_partial_fill(fill_qty);
+                        
+                        remaining -= fill_qty;
+                        book.set_last_price(best_price);
 
-                    if maker_order.remaining_quantity() == 0 {
-                        maker_order.status = OrderStatus::Filled;
-                        let _ = self.order_update_tx.send(maker_order.clone());
+                        let _ = self.trade_tx.send(trade.clone());
+
+                        if maker_order.remaining_quantity() == 0 {
+                            maker_order.status = OrderStatus::Filled;
+                            let _ = self.order_update_tx.send(maker_order.clone());
+                        } else {
+                            maker_order.status = OrderStatus::PartiallyFilled;
+                            let _ = self.order_update_tx.send(maker_order.clone());
+                        }
+                    }
+                }
+
+                if remaining > 0 && !level.orders.is_empty() {
+                    let first_order = &level.orders[0];
+                    if first_order.remaining_quantity() == 0 {
                         level.orders.remove(0);
-                    } else {
-                        maker_order.status = OrderStatus::PartiallyFilled;
-                        let _ = self.order_update_tx.send(maker_order.clone());
                     }
                 }
             }
@@ -270,33 +309,30 @@ impl MatchingEngine {
 
     fn process_cancel_order(&mut self, symbol: &str, order_id: uuid::Uuid) {
         debug!("Cancelling order: {:?}", order_id);
-        
-        if let Some(book) = self.orderbook_manager.get(symbol) {
-            let rt = tokio::runtime::Handle::current();
-            
-            rt.block_on(async {
-                let mut book_guard = book.write().await;
-                
-                if let Some((symbol, side)) = self.pending_orders.get(&order_id).map(|r| r.clone()) {
-                    let levels = match side {
-                        OrderSide::Buy => &mut book_guard.bids,
-                        OrderSide::Sell => &mut book_guard.asks,
-                    };
 
-                    for (_, level) in levels.iter_mut() {
-                        if let Some(mut order) = level.remove_order(order_id) {
-                            order.status = OrderStatus::Cancelled;
-                            let _ = self.order_update_tx.send(order);
-                            break;
-                        }
-                    }
+        let book = self.books.get_or_create(symbol);
 
-                    self.pending_orders.remove(&order_id);
+        if let Some((symbol_clone, side)) = self.pending_orders.get(&order_id).map(|r| r.clone()) {
+            let levels = match side {
+                OrderSide::Buy => &mut book.bids,
+                OrderSide::Sell => &mut book.asks,
+            };
+
+            'outer: for (_, level) in levels.iter_mut() {
+                if let Some(pos) = level.orders.iter().position(|o| o.id == order_id) {
+                    let mut order = level.orders.remove(pos);
+                    order.status = OrderStatus::Cancelled;
+                    level.update_partial_fill(order.remaining_quantity());
+                    let _ = self.order_update_tx.send(order);
+                    break 'outer;
                 }
+            }
 
-                let snapshot = book_guard.get_snapshot(20);
-                let _ = self.orderbook_update_tx.send(snapshot);
-            });
+            self.pending_orders.remove(&order_id);
+        }
+
+        if let Some(snapshot) = self.books.get_snapshot(symbol, 20) {
+            let _ = self.orderbook_update_tx.send(snapshot);
         }
     }
 }

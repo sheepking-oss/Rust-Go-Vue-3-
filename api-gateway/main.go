@@ -44,6 +44,7 @@ func main() {
 		cfg.RateLimit.RequestsPerSecond,
 		cfg.RateLimit.BurstSize,
 		cfg.RateLimit.Enabled,
+		cfg.JWT.Secret,
 	)
 	defer rateLimiter.Stop()
 
@@ -115,12 +116,14 @@ func setupRouter(
 	api := r.Group("/api/v1")
 	{
 		api.GET("/health", h.Health)
-		api.POST("/login", rateLimiter.Limit(), h.Login)
-		api.GET("/orderbook/:symbol", rateLimiter.Limit(), h.GetOrderBook)
+		
+		api.POST("/login", rateLimiter.LimitSmart(), h.Login)
+		
+		api.GET("/orderbook/:symbol", rateLimiter.LimitSmart(), h.GetOrderBook)
 	}
 
 	auth := api.Group("")
-	auth.Use(rateLimiter.LimitByUser())
+	auth.Use(rateLimiter.LimitSmart())
 	auth.Use(jwtMiddleware.AuthRequired())
 	{
 		auth.POST("/orders", h.PlaceOrder)
