@@ -13,164 +13,173 @@ import (
 	"golang.org/x/time/rate"
 )
 
-type RateLimiter struct {
-	visitors   map[string]*visitor
-	mu         sync.RWMutex
-	rps        float64
-	burst      int
-	enabled    bool
-	jwtSecret  []byte
-	cleanupTicker *time.Ticker
+type RateLimitPolicy struct {
+	RequestsPerSecond float64
+	BurstSize         int
 }
 
-type visitor struct {
-	limiter  *rate.Limiter
-	lastSeen time.Time
-}
-
-func NewRateLimiter(rps float64, burst int, enabled bool, jwtSecret string) *RateLimiter {
-	rl := &RateLimiter{
-		visitors:   make(map[string]*visitor),
-		rps:        rps,
-		burst:      burst,
-		enabled:    enabled,
-		jwtSecret:  []byte(jwtSecret),
+var (
+	DefaultPolicy = RateLimitPolicy{
+		RequestsPerSecond: 100.0,
+		BurstSize:         200,
 	}
 
-	go rl.cleanupVisitors()
+	AuthenticatedUserPolicy = RateLimitPolicy{
+		RequestsPerSecond: 50.0,
+		BurstSize:         100,
+	}
 
-	return rl
+	AnonymousIPPolicy = RateLimitPolicy{
+		RequestsPerSecond: 20.0,
+		BurstSize:         50,
+	}
+)
+
+type UserRateLimiter struct {
+	limiter    *rate.Limiter
+	policy     RateLimitPolicy
+	lastSeen   time.Time
+	identifier string
+	userID     string
+	isIP       bool
 }
 
-func (rl *RateLimiter) getLimiter(identifier string) *rate.Limiter {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
+func NewUserRateLimiter(identifier string, policy RateLimitPolicy) *UserRateLimiter {
+	return &UserRateLimiter{
+		limiter:    rate.NewLimiter(rate.Limit(policy.RequestsPerSecond), policy.BurstSize),
+		policy:     policy,
+		lastSeen:   time.Now(),
+		identifier: identifier,
+		userID:     extractUserID(identifier),
+		isIP:       isIPIdentifier(identifier),
+	}
+}
 
-	v, exists := rl.visitors[identifier]
-	if !exists {
-		limiter := rate.NewLimiter(rate.Limit(rl.rps), rl.burst)
-		rl.visitors[identifier] = &visitor{limiter, time.Now()}
+func (u *UserRateLimiter) Allow() bool {
+	u.lastSeen = time.Now()
+	return u.limiter.Allow()
+}
+
+func (u *UserRateLimiter) Tokens() float64 {
+	return u.limiter.Tokens()
+}
+
+func (u *UserRateLimiter) LastSeen() time.Time {
+	return u.lastSeen
+}
+
+func (u *UserRateLimiter) UserID() string {
+	return u.userID
+}
+
+func (u *UserRateLimiter) IsIP() bool {
+	return u.isIP
+}
+
+type RateLimiterRegistry struct {
+	limiters    map[string]*UserRateLimiter
+	mu          sync.RWMutex
+	jwtSecret   []byte
+	cleanupTicker *time.Ticker
+	stopped     chan struct{}
+}
+
+func NewRateLimiterRegistry(jwtSecret string) *RateLimiterRegistry {
+	registry := &RateLimiterRegistry{
+		limiters:  make(map[string]*UserRateLimiter),
+		jwtSecret: []byte(jwtSecret),
+		stopped:   make(chan struct{}),
+	}
+
+	go registry.startCleanupLoop()
+
+	return registry
+}
+
+func (r *RateLimiterRegistry) startCleanupLoop() {
+	r.cleanupTicker = time.NewTicker(1 * time.Minute)
+	defer r.cleanupTicker.Stop()
+
+	for {
+		select {
+		case <-r.cleanupTicker.C:
+			r.cleanupStaleLimiters()
+		case <-r.stopped:
+			return
+		}
+	}
+}
+
+func (r *RateLimiterRegistry) cleanupStaleLimiters() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := time.Now()
+	staleThreshold := 5 * time.Minute
+
+	for identifier, limiter := range r.limiters {
+		if now.Sub(limiter.LastSeen()) > staleThreshold {
+			delete(r.limiters, identifier)
+			zap.L().Debug("Cleaned up stale rate limiter",
+				zap.String("identifier", identifier),
+			)
+		}
+	}
+}
+
+func (r *RateLimiterRegistry) getOrCreateLimiter(identifier string, policy RateLimitPolicy) *UserRateLimiter {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	limiter, exists := r.limiters[identifier]
+	if exists {
 		return limiter
 	}
 
-	v.lastSeen = time.Now()
-	return v.limiter
+	limiter = NewUserRateLimiter(identifier, policy)
+	r.limiters[identifier] = limiter
+
+	zap.L().Debug("Created new rate limiter",
+		zap.String("identifier", identifier),
+		zap.Float64("rps", policy.RequestsPerSecond),
+		zap.Int("burst", policy.BurstSize),
+	)
+
+	return limiter
 }
 
-func (rl *RateLimiter) cleanupVisitors() {
-	rl.cleanupTicker = time.NewTicker(time.Minute)
-	defer rl.cleanupTicker.Stop()
-
-	for range rl.cleanupTicker.C {
-		rl.mu.Lock()
-		for identifier, v := range rl.visitors {
-			if time.Since(v.lastSeen) > 3*time.Minute {
-				delete(rl.visitors, identifier)
-			}
-		}
-		rl.mu.Unlock()
-	}
+func (r *RateLimiterRegistry) getLimiterForIdentifier(identifier string) *UserRateLimiter {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.limiters[identifier]
 }
 
-func (rl *RateLimiter) Limit() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if !rl.enabled {
-			c.Next()
-			return
-		}
-
-		identifier := rl.getClientIdentifier(c)
-		limiter := rl.getLimiter(identifier)
-
-		if !limiter.Allow() {
-			zap.L().Warn("Rate limit exceeded",
-				zap.String("client", identifier),
-				zap.String("path", c.Request.URL.Path),
-			)
-
-			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
-				"success": false,
-				"message": "Rate limit exceeded. Please try again later.",
-				"retry_after": int(1.0 / rl.rps * 2),
-			})
-			return
-		}
-
-		c.Next()
-	}
+func (r *RateLimiterRegistry) Allow(identifier string, policy RateLimitPolicy) bool {
+	limiter := r.getOrCreateLimiter(identifier, policy)
+	return limiter.Allow()
 }
 
-func (rl *RateLimiter) LimitByUser() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if !rl.enabled {
-			c.Next()
-			return
-		}
-
-		identifier := rl.getUserIdentifier(c)
-		limiter := rl.getLimiter(identifier)
-
-		if !limiter.Allow() {
-			zap.L().Warn("User rate limit exceeded",
-				zap.String("user", identifier),
-				zap.String("path", c.Request.URL.Path),
-			)
-
-			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
-				"success": false,
-				"message": "Rate limit exceeded. Please try again later.",
-			})
-			return
-		}
-
-		c.Next()
-	}
-}
-
-func (rl *RateLimiter) LimitSmart() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if !rl.enabled {
-			c.Next()
-			return
-		}
-
-		identifier := rl.getSmartIdentifier(c)
-		limiter := rl.getLimiter(identifier)
-
-		if !limiter.Allow() {
-			zap.L().Warn("Smart rate limit exceeded",
-				zap.String("identifier", identifier),
-				zap.String("path", c.Request.URL.Path),
-			)
-
-			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
-				"success": false,
-				"message": "Rate limit exceeded. Please try again later.",
-			})
-			return
-		}
-
-		c.Set("rate_limit_identifier", identifier)
-		c.Next()
-	}
-}
-
-func (rl *RateLimiter) getSmartIdentifier(c *gin.Context) string {
-	userID := rl.tryGetUserIDFromToken(c)
+func (r *RateLimiterRegistry) AllowWithSmartPolicy(c *gin.Context) (allowed bool, identifier string) {
+	userID := r.tryGetUserIDFromToken(c)
+	
 	if userID != "" {
-		return "user:" + userID
+		identifier = "user:" + userID
+		return r.Allow(identifier, AuthenticatedUserPolicy), identifier
 	}
 	
 	if existingID, exists := c.Get("user_id"); exists {
 		if idStr, ok := existingID.(string); ok && idStr != "" {
-			return "user:" + idStr
+			identifier = "user:" + idStr
+			return r.Allow(identifier, AuthenticatedUserPolicy), identifier
 		}
 	}
 
-	return "ip:" + rl.getClientIP(c)
+	ip := r.getClientIP(c)
+	identifier = "ip:" + ip
+	return r.Allow(identifier, AnonymousIPPolicy), identifier
 }
 
-func (rl *RateLimiter) tryGetUserIDFromToken(c *gin.Context) string {
+func (r *RateLimiterRegistry) tryGetUserIDFromToken(c *gin.Context) string {
 	authHeader := c.GetHeader("Authorization")
 	if authHeader == "" {
 		return ""
@@ -188,7 +197,7 @@ func (rl *RateLimiter) tryGetUserIDFromToken(c *gin.Context) string {
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
-		return rl.jwtSecret, nil
+		return r.jwtSecret, nil
 	})
 
 	if err != nil || !token.Valid {
@@ -198,21 +207,7 @@ func (rl *RateLimiter) tryGetUserIDFromToken(c *gin.Context) string {
 	return claims.UserID
 }
 
-func (rl *RateLimiter) getClientIdentifier(c *gin.Context) string {
-	return "ip:" + rl.getClientIP(c)
-}
-
-func (rl *RateLimiter) getUserIdentifier(c *gin.Context) string {
-	userID, exists := c.Get("user_id")
-	if exists {
-		if idStr, ok := userID.(string); ok {
-			return "user:" + idStr
-		}
-	}
-	return rl.getClientIdentifier(c)
-}
-
-func (rl *RateLimiter) getClientIP(c *gin.Context) string {
+func (r *RateLimiterRegistry) getClientIP(c *gin.Context) string {
 	ip := c.ClientIP()
 	
 	forwarded := c.GetHeader("X-Forwarded-For")
@@ -231,28 +226,183 @@ func (rl *RateLimiter) getClientIP(c *gin.Context) string {
 	return ip
 }
 
-func (rl *RateLimiter) Stop() {
-	if rl.cleanupTicker != nil {
-		rl.cleanupTicker.Stop()
+func (r *RateLimiterRegistry) Stop() {
+	select {
+	case <-r.stopped:
+	default:
+		close(r.stopped)
+	}
+	
+	if r.cleanupTicker != nil {
+		r.cleanupTicker.Stop()
 	}
 }
 
-type LimitConfig struct {
-	RequestsPerSecond float64
-	BurstSize         int
+func (r *RateLimiterRegistry) GetStats() map[string]interface{} {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	stats := make(map[string]interface{})
+	userCount := 0
+	ipCount := 0
+	
+	for _, limiter := range r.limiters {
+		if limiter.IsIP() {
+			ipCount++
+		} else {
+			userCount++
+		}
+	}
+	
+	stats["total_limiters"] = len(r.limiters)
+	stats["user_limiters"] = userCount
+	stats["ip_limiters"] = ipCount
+	
+	return stats
 }
 
-var DefaultLimitConfig = LimitConfig{
-	RequestsPerSecond: 100.0,
-	BurstSize:         200,
+func (r *RateLimiterRegistry) Limit() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ip := r.getClientIP(c)
+		identifier := "ip:" + ip
+		
+		if !r.Allow(identifier, DefaultPolicy) {
+			zap.L().Warn("Rate limit exceeded (IP)",
+				zap.String("identifier", identifier),
+				zap.String("path", c.Request.URL.Path),
+			)
+
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"success": false,
+				"message": "Rate limit exceeded. Please try again later.",
+			})
+			return
+		}
+
+		c.Set("rate_limit_identifier", identifier)
+		c.Next()
+	}
 }
 
-var PerUserLimitConfig = LimitConfig{
-	RequestsPerSecond: 50.0,
-	BurstSize:         100,
+func (r *RateLimiterRegistry) LimitByUser() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		identifier := "ip:" + r.getClientIP(c)
+		
+		if userID, exists := c.Get("user_id"); exists {
+			if idStr, ok := userID.(string); ok {
+				identifier = "user:" + idStr
+			}
+		}
+		
+		if !r.Allow(identifier, AuthenticatedUserPolicy) {
+			zap.L().Warn("Rate limit exceeded (User)",
+				zap.String("identifier", identifier),
+				zap.String("path", c.Request.URL.Path),
+			)
+
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"success": false,
+				"message": "Rate limit exceeded. Please try again later.",
+			})
+			return
+		}
+
+		c.Set("rate_limit_identifier", identifier)
+		c.Next()
+	}
 }
 
-var PerIPLimitConfig = LimitConfig{
-	RequestsPerSecond: 20.0,
-	BurstSize:         50,
+func (r *RateLimiterRegistry) LimitSmart() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		allowed, identifier := r.AllowWithSmartPolicy(c)
+		
+		if !allowed {
+			zap.L().Warn("Smart rate limit exceeded",
+				zap.String("identifier", identifier),
+				zap.String("path", c.Request.URL.Path),
+			)
+
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"success": false,
+				"message": "Rate limit exceeded. Please try again later.",
+			})
+			return
+		}
+
+		c.Set("rate_limit_identifier", identifier)
+		c.Next()
+	}
+}
+
+func NewRateLimiter(rps float64, burst int, enabled bool, jwtSecret string) *RateLimiter {
+	registry := NewRateLimiterRegistry(jwtSecret)
+	
+	return &RateLimiter{
+		registry:    registry,
+		rps:         rps,
+		burst:       burst,
+		enabled:     enabled,
+		jwtSecret:   []byte(jwtSecret),
+	}
+}
+
+type RateLimiter struct {
+	registry    *RateLimiterRegistry
+	rps         float64
+	burst       int
+	enabled     bool
+	jwtSecret   []byte
+}
+
+func (rl *RateLimiter) Limit() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !rl.enabled {
+			c.Next()
+			return
+		}
+		rl.registry.Limit()(c)
+	}
+}
+
+func (rl *RateLimiter) LimitByUser() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !rl.enabled {
+			c.Next()
+			return
+		}
+		rl.registry.LimitByUser()(c)
+	}
+}
+
+func (rl *RateLimiter) LimitSmart() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !rl.enabled {
+			c.Next()
+			return
+		}
+		rl.registry.LimitSmart()(c)
+	}
+}
+
+func (rl *RateLimiter) Stop() {
+	if rl.registry != nil {
+		rl.registry.Stop()
+	}
+}
+
+func extractUserID(identifier string) string {
+	if strings.HasPrefix(identifier, "user:") {
+		return strings.TrimPrefix(identifier, "user:")
+	}
+	return ""
+}
+
+func isIPIdentifier(identifier string) bool {
+	return strings.HasPrefix(identifier, "ip:")
+}
+
+type Claims struct {
+	UserID   string `json:"user_id"`
+	Username string `json:"username"`
+	jwt.RegisteredClaims
 }
